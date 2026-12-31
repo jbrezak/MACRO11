@@ -50,6 +50,7 @@ DAMAGE.
 #include "assemble.h"
 #include "assemble_aux.h"
 #include "listing.h"
+#include "macros.h"
 #include "object.h"
 #include "symbols.h"
 
@@ -120,6 +121,19 @@ static void print_help(
     printf("-o  gives the object file name (.OBJ)\n");
     printf("-p  gives the name of a directory in which .MCALLed macros may be found.\n");
     printf("    Sets environment variable \"MCALL\".\n");
+    printf("-s  load a system macro library.  Multiple allowed.\n");
+    printf("    System libraries are searched after every -m library, per\n");
+    printf("    LR 7.8, and are not affected by the reverse -m order.\n");
+    printf("    Environment variable \"MACRO11_SYSLIB\" gives a PATHSEP-separated\n");
+    printf("    default list; any -s replaces it.\n");
+    printf("-I  gives a PATHSEP-separated list of directories searched for\n");
+    printf("    .INCLUDEd files.  Modelled on the C compiler.\n");
+    printf("    Both -I<list> and -I <list> are accepted; repeated -I options\n");
+    printf("    are concatenated, in the order given.\n");
+    printf("    Searched after the directory of the file doing the including\n");
+    printf("    and before the current directory, as with a quoted #include.\n");
+    printf("    Environment variable \"MACRO11_INCLUDE\" gives a default list;\n");
+    printf("    any -I replaces it.\n");
 
     printf("-v  print version\n");
     printf("    Violates DEC standard, but sometimes needed\n");
@@ -140,13 +154,43 @@ static void print_help(
     printf("ME  (on)     - list macro expansion (no func)\n");
     printf("BEX (on)     - show binary (no func)\n");
     printf("MD  (on)     - list macro/rept definition\n");
-    printf("LISTHEX (on) - list assembled code in hex notation (standard is octal)\n");
+    printf("LISTHEX (off) - list assembled code in hex notation (standard is octal)\n");
     printf("\n");
 }
 
 void usage(char *message) {
     fputs(message, stderr);
     exit(EXIT_FAILURE);
+}
+
+/* include_add appends one -I argument to the search path.
+
+   The list is accumulated as the PATHSEP-separated string the user
+   wrote rather than as a parsed array: dec_filename is the only reader
+   and it splits the string as it walks it, so there is nothing to gain
+   from splitting it here too.  An empty option is ignored rather than
+   adding a separator, which would otherwise leave a hole in the list. */
+
+static void include_add(
+    char *list)
+{
+    size_t          len;
+    char           *joined;
+
+    if (list == NULL || *list == 0)
+        return;
+
+    if (include_path == NULL) {
+        include_path = memcheck(strdup(list));
+        return;
+    }
+
+    len = strlen(include_path) + strlen(PATHSEP) + strlen(list) + 1;
+    joined = memcheck(malloc(len));
+    sprintf(joined, "%s%s%s", include_path, PATHSEP, list);
+
+    free(include_path);
+    include_path = joined;
 }
 
 
@@ -166,6 +210,8 @@ int main(
     int             i;
     STACK           stack;
     int             errcount;
+    int             syslib_given = 0;
+    int             include_given = 0;
 
     if (argc <= 1) {
         print_help();
@@ -212,6 +258,48 @@ int main(
                     exit(EXIT_FAILURE);
                 }
                 nr_mlbs++;
+            } else if (cp[0] == 'I' || cp[0] == 'i') {
+                /* Include search path, modelled on the C compiler.
+
+                   Both spellings are accepted: -I<list> with the list
+                   attached and -I <list> with it as the next argument,
+                   because that is what cc, gcc and clang all take and
+                   a cross assembler is most often driven from a build
+                   file written for one of them.
+
+                   Repeated options concatenate with PATHSEP between
+                   them, so -I a -I b and -I a:b mean the same thing.
+                   The load has to wait until the command line is read,
+                   for the same reason -s does: options are interleaved
+                   with the input file names, so an -I written before
+                   one would otherwise be followed by the environment
+                   variable it was meant to replace. */
+
+                if (cp[1] != 0) {
+                    include_add(cp + 1);
+                } else {
+                    if (arg >= argc - 1 || *argv[arg + 1] == '-') {
+                        usage("-I must be followed by a search path\n");
+                    }
+                    arg++;
+                    include_add(argv[arg]);
+                }
+                include_given = 1;
+            } else if (!stricmp(cp, "s")) {
+                /* System macro library, overriding MACRO11_SYSLIB */
+                /* Options are parsed left to right and interleaved with
+                   the input file names, so this cannot load anything
+                   yet: the environment default has to be suppressed
+                   only once the whole command line has been read, or a
+                   -s placed before an input file would be followed by
+                   the variable it was meant to replace. */
+
+                if(arg >= argc-1 || *argv[arg+1] == '-') {
+                    usage("-s must be followed by a macro library file name\n");
+                }
+                arg++;
+                syslib_given = 1;
+                syslib_load(argv[arg]);
             } else if (!stricmp(cp, "p")) {
                 /* P for search path */
                 /* The -p option gives the name of a directory in
@@ -270,14 +358,14 @@ int main(
             } else if (!stricmp(cp, "ysl")) {
                 /* set symbol_len */
                 if (arg >= argc-1) {
-                    usage("-s must be followed by a number\n");
+                    usage("-ysl must be followed by a number\n");
                 } else {
                 char           *s = argv[++arg];
                 char           *endp;
                 int             sl = strtol(s, &endp, 10);
 
                 if (*endp || sl < SYMMAX_DEFAULT || sl > SYMMAX_MAX) {
-                        usage("-s must be followed by a number\n");
+                        usage("-ysl must be followed by a number\n");
                 }
                 symbol_len = sl;
                 }
@@ -292,6 +380,31 @@ int main(
         } else {
             fnames[nr_files++] = argv[arg];
         }
+
+    /* MACRO11_SYSLIB names the system macro libraries, as a
+       PATHSEP-separated list.  -s replaces it rather than adding to
+       it, and since options are parsed interleaved with the input file
+       names the decision has to wait until the whole command line has
+       been read: a -s written before an input file would otherwise be
+       followed by the variable it was meant to override. */
+
+    if (!syslib_given) {
+        char           *env = getenv("MACRO11_SYSLIB");
+
+        if (env != NULL && *env != 0)
+            syslib_load(env);
+    }
+
+    /* MACRO11_INCLUDE is the same arrangement for -I: the variable
+       supplies the default and an -I replaces it.  Same reason for the
+       delay -- see the note above. */
+
+    if (!include_given) {
+        char           *env = getenv("MACRO11_INCLUDE");
+
+        if (env != NULL && *env != 0)
+            include_path = memcheck(strdup(env));
+    }
 
     if (objname) {
         obj = fopen(objname, "wb");
@@ -325,8 +438,8 @@ int main(
     pass = 0;
     stmtno = 0;
     lsb = 0;
-    last_lsb = -1;
-    last_locsym = 32767;
+    enabl_lsb = 0;
+    reset_macro_local_symbols();
     last_cond = -1;
     sect_sp = -1;
     suppressed = 0;
@@ -366,16 +479,43 @@ int main(
     current_pc->section = &blank_section;
     last_dot_section = NULL;
 
+    /* lsb and enabl_lsb are a pair and have to be reset together.  The
+       manual (MACRO-11 LR, Table 6-3) makes LSB's default "Disable", so
+       each pass starts as if no .ENABL LSB had been seen.  Resetting
+       only lsb left pass 1 running with pass 0's enabl_lsb, which
+       suppressed the bump for the first symbolic label and gave the
+       same N$ a different base in each pass -- so a label defined in
+       pass 0 could not be found by the reference in pass 1. */
+
+    /* The macro table goes with the statement counter.  assemble() only
+       expands a macro whose definition predates the current statement
+       (op->stmtno < stmtno), and stmtno restarts at zero for pass 1,
+       so a macro carrying a pass 0 statement number can never be
+       expanded again.  Two kinds of macro end up carrying one: the ones
+       .MCALL pulls from a library, which pass 1 skips because
+       lookup_sym still finds them, and the ones a macro redefines for
+       itself -- the DEC "define it once, then redefine it empty" pair
+       that BDOFF$, FCSMC$ and some sixty other library macros use.
+       Those got redefined part-way through pass 0 and so carried a
+       large statement number into pass 1, where nothing ever reached
+       it; the call was then not a macro call at all and the operands
+       were assembled as data.  Dropping the table makes pass 1
+       re-define everything it uses, which is what the two-pass scheme
+       assumes anyway. */
+
+    memset(macro_st.hash, 0, sizeof(macro_st.hash));
     pass = 1;
     stmtno = 0;
     lsb = 0;
-    last_lsb = -1;
-    last_locsym = 32767;
+    enabl_lsb = 0;
+    reset_macro_local_symbols();
     pop_cond(-1);
     sect_sp = -1;
     suppressed = 0;
 
     errcount = assemble_stack(&stack, &tr);
+
+    lib_check();
 
     text_flush(&tr);
 
@@ -388,11 +528,17 @@ int main(
     for (i = 0; i < nr_mlbs; i++)
         mlb_close(mlbs[i]);
 
+    for (i = 0; i < nr_sysmlbs; i++)
+        mlb_close(sysmlbs[i]);
+
     write_endmod(obj);
 
     if (obj != NULL)
         fclose(obj);
 
+    errcount += mlb_errors;
+    if (errcount == 0)
+        errcount = report_count;       /* reported but still assembled (a duplicate label): still a failure */
     if (errcount > 0)
         fprintf(stderr, "%d Errors\n", errcount);
 

@@ -37,6 +37,16 @@ char           *rept_stream_gets(
     REPT_STREAM    *rstr = (REPT_STREAM *) str;
     char           *cp;
 
+    /* The count is how many passes to make, so it has to be tested
+       before the first pass and not after it.  Decrementing only once
+       the buffer runs dry served the body once no matter what the count
+       said, so ".REPT 0" emitted a whole iteration and was indistinguishable
+       from ".REPT 1".  DEC emits nothing for a zero count -- PNARG2's
+       no-argument case, where .NARG is 0, occupies no bytes at all. */
+
+    if (rstr->count <= 0)
+        return NULL;
+
     for (;;) {
         if ((cp = buffer_stream_gets(str)) != NULL)
             return cp;
@@ -122,6 +132,7 @@ typedef struct irp_stream {
     char           *items;      /* The substitution items (in source code
                                    format) */
     int             offset;     /* Current offset into "items" */
+    int             tail;       /* the delimiter before the end was a comma: one more, empty, item */
     BUFFER         *body;       /* Original body */
     int             savecond;   /* Saved conditional level */
 } IRP_STREAM;
@@ -144,7 +155,7 @@ char           *irp_stream_gets(
 
         cp = istr->items + istr->offset;
 
-        if (!*cp)
+        if (!*cp && !istr->tail)
             return NULL;               /* No more items.  EOF. */
 
         arg = new_arg();
@@ -152,6 +163,15 @@ char           *irp_stream_gets(
         arg->locsym = 0;
         arg->label = istr->label;
         arg->value = getstring(cp, &cp);
+        istr->tail = 0;
+        {
+            /* <A,B,> is three arguments, the last one empty (MACRO-11 counts it; .NARG-style macros such as
+               QDPB$S rely on it) */
+            char       *after = skipwhite(cp);
+
+            if (*after == ',' && !*skipwhite(after + 1))
+                istr->tail = 1;
+        }
         cp = skipdelim(cp);
         istr->offset = (int) (cp - istr->items);
 
@@ -237,6 +257,7 @@ STREAM         *expand_irp(
     str->body = gb;
     str->items = items;
     str->offset = 0;
+    str->tail = 0;
     str->label = label;
     str->savecond = last_cond;
 

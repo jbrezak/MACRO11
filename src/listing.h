@@ -47,9 +47,25 @@ void            list_word(
     int size,
     char *flags);
 
+/* The location counter of a line that carries a label.  DEC lists a
+   label at its address even when the statement after it produces no
+   words; see listing.c. */
+
+void            list_label(
+    STREAM *str,
+    unsigned addr);
+
 void            list_value(
     STREAM *str,
     unsigned word);
+
+/* The transfer address of a .END line.  Unlike list_word and
+   list_value it fills no location column; see listing.c. */
+
+void            list_xfer(
+    STREAM *str,
+    unsigned word,
+    char *flags);
 
 void            list_source(
     STREAM *str,
@@ -57,6 +73,8 @@ void            list_source(
 
 void            list_flush(
     void);
+
+extern int      report_count;          /* diagnostics printed by report() in the listing pass */
 
 void            report(
     STREAM *str,

@@ -47,6 +47,7 @@ DAMAGE.
 #include "rad50.h"
 
 #include "object.h"
+#include "listing.h"
 
 #include "macro11.h"
 
@@ -207,6 +208,30 @@ int gsd_xfer(
     return gsd_write(gsd, name, 010, GSD_XFER, value);
 }
 
+/* The one naming rule for what the linker sees: a global, program section or transfer address is up to six
+   characters of RAD50 (A-Z 0-9 $ .), written exactly.  A name that does not fit used to be cut at six
+   characters, and an underscore came out as a blank, so two different names could meet at link time.  It is
+   an error now.  (-ysl and -yus let a source use longer names for symbols that stay inside the module.) */
+/* the GSD is written at the end of pass 0, when report() is silent: print and count it here */
+static void object_name_error(const char *kind, const char *name, const char *why)
+{
+    fprintf(stderr, "**:0: ***ERROR %s name %s %s\n", kind, name, why);
+    report_count++;
+}
+
+static void check_object_name(const char *kind, const char *name)
+{
+    const char *p;
+    for (p = name; *p; p++)
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+              *p == '$' || *p == '.' || *p == ' ')) {
+            object_name_error(kind, name, "has a character that RAD50 cannot hold");
+            return;
+        }
+    if (p - name > 6)
+        object_name_error(kind, name, "is longer than 6 characters; the object file cannot hold it");
+}
+
 /* gsd_global - Write a global definition or reference to GSD */
 /* Caller must be aware of the proper flags. */
 int gsd_global(
@@ -215,6 +240,7 @@ int gsd_global(
     int flags,
     unsigned value)
 {
+    check_object_name("Global", name);
     return gsd_write(gsd, name, flags, GSD_GLOBAL, value);
 }
 
@@ -226,6 +252,7 @@ int gsd_psect(
     int flags,
     int size)
 {
+    check_object_name("Program section", name);
     return gsd_write(gsd, name, flags, GSD_PSECT, size);
 }
 

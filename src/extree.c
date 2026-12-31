@@ -256,6 +256,7 @@ EX_TREE        *evaluate(
     case EX_UNDEFINED_SYM:
         /* Copy temp and undefined symbols */
         res = new_temp_sym(tp->data.symbol->label, tp->data.symbol->section, tp->data.symbol->value);
+        res->data.symbol->flags = tp->data.symbol->flags;   /* keeps SYMBOLFLAG_LOCAL: a copied n$ reference must not become an implicit global */
         res->type = tp->type;
         break;
 
@@ -267,9 +268,9 @@ EX_TREE        *evaluate(
             res = new_ex_lit(~tp->data.lit);
             free_tree(tp);
         } else {
-            /* Copy verbatim. */
+            /* Copy verbatim: it stays a complement (^C<external> was copied back as a negate). */
             res = new_ex_tree();
-            res->type = EX_NEG;
+            res->type = EX_COM;
             res->cp = tp->cp;
             res->data.child.left = tp;
         }
@@ -282,8 +283,10 @@ EX_TREE        *evaluate(
             /* negate literal */
             res = new_ex_lit((unsigned) -(int) tp->data.lit);
             free_tree(tp);
-        } else if (tp->type == EX_SYM || tp->type == EX_TEMP_SYM) {
-            /* Make a temp sym with the negative value of the given
+        } else if ((tp->type == EX_SYM || tp->type == EX_TEMP_SYM) &&
+                   (tp->data.symbol->flags & (SYMBOLFLAG_GLOBAL | SYMBOLFLAG_DEFINITION)) != SYMBOLFLAG_GLOBAL) {
+            /* (not an external: its value is not known here and the reference must stay in the object)
+               Make a temp sym with the negative value of the given
                sym (this works for symbols within relocatable sections
                too) */
             res = new_temp_sym("*TEMP", tp->data.symbol->section, (unsigned) -(int) tp->data.symbol->value);
@@ -299,8 +302,12 @@ EX_TREE        *evaluate(
         break;
 
     case EX_ERR:
-        /* Copy */
-        res = ex_err(tp->data.child.left, tp->cp);
+        /* Recurse rather than copy the child pointer: parse_expr() frees
+           the tree we were handed, so a shared child would dangle.
+           A NULL child is normal -- parse_unary/get_symbol report errors
+           with ex_err(NULL, ...). */
+        res = ex_err(tp->data.child.left ? evaluate(tp->data.child.left, undef) : NULL,
+                     tp->cp);
         break;
 
     case EX_ADD:

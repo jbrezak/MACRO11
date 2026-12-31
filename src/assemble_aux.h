@@ -30,6 +30,10 @@ int             express_sym_offset(
     SYMBOL **sym,
     unsigned *offset);
 
+int             express_xfer(
+    EX_TREE *value,
+    unsigned *result);
+
 void            change_dot(
     TEXT_RLD *tr,
     int size);

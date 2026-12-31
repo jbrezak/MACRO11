@@ -62,4 +62,18 @@ extern void     mlb_close(
 extern void     mlb_extract(
     MLB *mlb);
 
+/* System macro libraries: syslib_load opens every file named in the
+   PATHSEP-separated list in "list" and appends them to sysmlbs. */
+extern void     syslib_load(
+    char *list);
+
+/* .LIBRARY bookkeeping: lib_note records a declared name, lib_check
+   reports the declared ones that no -m supplied. */
+extern void     lib_note(
+    char *name);
+extern void     lib_check(
+    void);
+
+extern int mlb_errors;
+
 #endif /* MLB_H */

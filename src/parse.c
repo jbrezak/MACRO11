@@ -17,7 +17,9 @@
 char           *skipwhite(
     char *cp)
 {
-    while (*cp == ' ' || *cp == '\t')
+    /* A form feed is white space: library macros (EXEMC's EPKDF$) carry
+       lines that hold nothing but one. */
+    while (*cp == ' ' || *cp == '\t' || *cp == '\f')
         cp++;
     return cp;
 }
@@ -50,6 +52,55 @@ char           *getstring(
     if (!brackrange(cp, &start, &len, endp)) {
         start = 0;
         len = strcspn(cp, " \t\n,;");
+        if (endp)
+            *endp = cp + len;
+    }
+
+    str = memcheck(malloc(len + 1));
+    memcpy(str, cp + start, len);
+    str[len] = 0;
+
+    return str;
+}
+
+/* get_fspec - read a file specification.
+
+   getstring stops at a comma because a comma separates macro arguments.
+   A file specification has no arguments, and a DEC directory or UIC
+   clause is written [group,member], so the comma is part of the name:
+   reading ".INCLUDE /LB:[11,10]RSXMC/" with getstring handed back
+   "/LB:[11", which no host file can ever match.  Everything up to
+   whitespace or a comment terminates the spec instead.
+
+   The quoted forms are still honoured -- <...> and ^X both nest -- so
+   a spec written .INCLUDE <...> keeps working. */
+
+char           *get_fspec(
+    char *cp,
+    char **endp)
+{
+    int             len;
+    int             start;
+    char           *str;
+
+    if (*cp == '"' && strchr(cp + 1, '"') != NULL) {
+        /* .INCLUDE "file": a quoted specification, delimited like the
+           slash form.  The quotes are not part of the name. */
+        start = 1;
+        len = (int) (strchr(cp + 1, '"') - (cp + 1));
+        if (endp)
+            *endp = cp + len + 2;
+        /* Hand it back as /file/ so it is looked up like the slash form:
+           beside the including file, then the -I list, then here. */
+        str = memcheck(malloc(len + 3));
+        str[0] = '/';
+        memcpy(str + 1, cp + start, len);
+        str[len + 1] = '/';
+        str[len + 2] = 0;
+        return str;
+    } else if (!brackrange(cp, &start, &len, endp)) {
+        start = 0;
+        len = strcspn(cp, " \t\n;");
         if (endp)
             *endp = cp + len;
     }
@@ -102,6 +153,134 @@ SYMBOL         *get_op(
 }
 
 
+
+/* Does this expression mention a register?  Such an operand ("2+R0") is not
+   a valid PDP-11 operand -- the manual defines only Rn, (Rn), (Rn)+, -(Rn)
+   and X(Rn) -- but DEC's MACRO folds the expression down and ORs the result
+   into the mode field anyway.  Match it, so that listings of macro-generated
+   operands agree. */
+
+static int tree_has_register(
+    EX_TREE *tp)
+{
+    if (tp == NULL)
+        return FALSE;
+
+    switch (tp->type) {
+    case EX_SYM:
+    case EX_TEMP_SYM:
+    case EX_UNDEFINED_SYM:
+        return tp->data.symbol != NULL
+            && tp->data.symbol->section != NULL
+            && tp->data.symbol->section->type == SECTION_REGISTER;
+
+    case EX_COM:
+    case EX_NEG:
+        return tree_has_register(tp->data.child.left);
+
+    case EX_ADD:
+    case EX_SUB:
+    case EX_MUL:
+    case EX_DIV:
+    case EX_AND:
+    case EX_OR:
+        return tree_has_register(tp->data.child.left)
+            || tree_has_register(tp->data.child.right);
+
+    default:
+        return FALSE;
+    }
+}
+
+/* Fold an expression that mentions a register down to a constant.  A register
+   contributes its number, so "3+R1" folds to 4.  Returns FALSE if anything
+   else is in the tree -- a plain symbol, an undefined symbol -- in which case
+   the caller must fall back on a relocatable operand. */
+
+static int fold_reg_value(
+    EX_TREE *tp,
+    unsigned *out)
+{
+    unsigned        left, right;
+
+    if (tp == NULL) {
+        *out = 0;
+        return TRUE;
+    }
+
+    switch (tp->type) {
+    case EX_LIT:
+        *out = tp->data.lit;
+        return TRUE;
+
+    case EX_SYM:
+    case EX_TEMP_SYM:
+    case EX_UNDEFINED_SYM:
+        if (!tree_has_register(tp))
+            return FALSE;
+        *out = tp->data.symbol->value;
+        return TRUE;
+
+    case EX_COM:
+        if (!fold_reg_value(tp->data.child.left, &left))
+            return FALSE;
+        *out = ~left;
+        return TRUE;
+
+    case EX_NEG:
+        if (!fold_reg_value(tp->data.child.left, &left))
+            return FALSE;
+        *out = (unsigned) -(int) left;
+        return TRUE;
+
+    case EX_ADD:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        *out = left + right;
+        return TRUE;
+
+    case EX_SUB:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        *out = left - right;
+        return TRUE;
+
+    case EX_MUL:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        *out = left * right;
+        return TRUE;
+
+    case EX_DIV:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        if (right == 0)
+            return FALSE;
+        *out = left / right;
+        return TRUE;
+
+    case EX_AND:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        *out = left & right;
+        return TRUE;
+
+    case EX_OR:
+        if (!fold_reg_value(tp->data.child.left, &left)
+            || !fold_reg_value(tp->data.child.right, &right))
+            return FALSE;
+        *out = left | right;
+        return TRUE;
+
+    default:
+        return FALSE;
+    }
+}
 
 /* get_mode - parse a general addressing mode. */
 
@@ -236,6 +415,22 @@ int get_mode(
             free_tree(mode->offset);
             mode->offset = NULL;
             mode->type |= sym->value;
+            return TRUE;
+        }
+    }
+
+    /* An expression that mentions a register is not a legal operand, but DEC
+       ORs its folded value into the mode field and emits no extension word.
+       A bare expression (MOV 2,R1) is *not* like this -- it stays an address
+       -- so the register test has to gate this. */
+
+    if (tree_has_register(mode->offset)) {
+        unsigned        value;
+
+        if (fold_reg_value(mode->offset, &value)) {
+            mode->type |= value;
+            free_tree(mode->offset);
+            mode->offset = NULL;
             return TRUE;
         }
     }
@@ -457,6 +652,92 @@ EX_TREE        *parse_binary(
     return leftp;
 }
 
+/* Whether cp begins with a local symbol, "n$" as LR 3.5 defines it.
+
+   parse_unary needs this and nothing more: a local symbol starts with
+   a digit exactly as a number does, so the numeric branch has to
+   step aside for one and only one.
+
+   It used to ask get_symbol instead, and get_symbol does not answer
+   that question.  It counts a leading digit as two and subtracts one
+   for every character that is not a digit, then reports "symbol" for
+   anything left at zero or below -- so a token carrying two or more
+   non-digits comes back as a symbol whatever it is.  "^X0D76A" has
+   two of them, D and A, and so was handed to the symbol path as a
+   symbol named 0D76A rather than as the number 55146.  That is the
+   "Complex expression cannot be assigned to a symbol" on every T
+   constant in md5.mac, and the same for sha1, sha256 and md4.
+
+   A single non-digit happened to work by accident: it leaves the
+   count at one, which is the local symbol case, and the missing '$'
+   then makes get_symbol give up and return NULL.  "0A478" parses
+   today and "0D76A" does not, for no reason anyone can see.
+
+   DEC's own rule is that the first character of a hex literal must
+   be a digit -- "^XF8" is invalid, "^X0F8" is what you write -- so
+   every literal that reaches here has already passed the isdigit
+   test above and is a number unless it is one of these.
+
+   The '$' has to end the token.  "13$4" and "13$AB" are not local
+   symbols, and neither is "0D76A". */
+
+static int is_local_label(
+    char *cp)
+{
+    char           *p = cp;
+
+    if (!isdigit(*p))
+        return 0;
+
+    while (isdigit(*p))
+        p++;
+
+    if (*p != '$')
+        return 0;
+
+    return !issym(p[1]);
+}
+
+/* Whether cp begins with a name like 5A$ or 64D$: a digit first, a $ last
+   and something other than digits in between.  It is an ordinary symbol, not
+   a numeric local one, and DEC's code uses them for labels that must not
+   open or close a local symbol block.  A hex literal cannot end in $, so
+   this does not disturb "^X0D76A". */
+
+static int is_dollar_name(
+    char *cp)
+{
+    char           *p = cp;
+    int             other = 0;
+
+    if (!isdigit(*p))
+        return 0;
+
+    while (issym(*p)) {
+        if (!isdigit(*p) && *p != '$')
+            other = 1;
+        p++;
+    }
+
+    return other && p[-1] == '$';
+}
+
+char           *skip_blockmark(
+    char *cp,
+    int *block)
+{
+    *block = -1;
+    if (*cp == BLOCKMARK) {
+        char           *end;
+
+        *block = (int) strtol(cp + 1, &end, 10);
+        if (*end == BLOCKMARK)
+            return end + 1;
+        *block = -1;
+    }
+    return cp;
+}
+
 /* get_symbol is used all over the place to pull a symbol out of the
    text.  */
 
@@ -468,8 +749,12 @@ char           *get_symbol(
     int             len;
     char           *symcp;
     int             digits = 0;
+    int             block;
 
     cp = skipwhite(cp);                /* Skip leading whitespace */
+    cp = skip_blockmark(cp, &block);
+    if (block < 0)
+        block = lsb;
 
     if (!issym(*cp))
         return NULL;
@@ -509,7 +794,7 @@ char           *get_symbol(
             if (symcp[len - 1] == '$') {
                 char           *newsym = memcheck(malloc(32));  /* Overkill */
 
-                sprintf(newsym, "%ld$%d", strtol(symcp, NULL, 10), lsb);
+                sprintf(newsym, "%ld$%d", strtol(symcp, NULL, 10), block);
                 free(symcp);
                 symcp = newsym;
                 if (islocal)
@@ -549,7 +834,7 @@ int brackrange(
     char            endstr[6];
     int             endlen;
     int             nest;
-    int             len;
+    int             pos;
 
     switch (*cp) {
     case '^':
@@ -569,22 +854,41 @@ int brackrange(
 
     cp += *start;
 
-    len = 0;
+    /* pos walks the scan and len is what the caller gets back.  The
+       original loop forgot to step over the delimiter it had just
+       matched, so a '<' with nothing between it and the next '<' left
+       pos where it was and the scan spun forever; and the two cannot
+       be shared, because handing back pos as the length would include
+       the closing '>' in the text.  pos ends up one past the closing
+       delimiter, so the content is one endlen shorter. */
+
+    pos = 0;
     nest = 1;
     while (nest) {
         int             sublen;
 
-        sublen = strcspn(cp + len, endstr);
-        if (cp[len + sublen] == '<')
+        sublen = strcspn(cp + pos, endstr);
+        pos += sublen;
+        if (cp[pos] == '\0') {
+            /* The line ran out before the range closed.  strcspn
+               counts the terminator, so this is the end of the
+               string rather than a delimiter.  Take what is left
+               instead of looping forever on it. */
+            *length = pos;
+            if (endp)
+                *endp = cp + pos;
+            return 1;
+        }
+        if (cp[pos] == '<')
             nest++;
         else
             nest--;
-        len += sublen;
+        pos += endlen;
     }
 
-    *length = len;
+    *length = pos - endlen;
     if (endp)
-        *endp = cp + len + endlen;
+        *endp = cp + pos;
 
     return 1;
 }
@@ -679,6 +983,11 @@ EX_TREE        *parse_unary(
                     value = rad50(cp + start, NULL);
                 else
                     value = rad50(cp, &endcp);
+                /* ^R takes three characters.  DEC's MACRO takes no more and
+                   lets any further RAD50 characters go without a diagnostic:
+                   "MOV #^R ABC,R2" assembles to " AB" and passes over the C. */
+                while (*endcp != 0 && *endcp != ' ' && strchr("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789$.%", *endcp))
+                    endcp++;
                 tp = new_ex_lit(value);
                 tp->cp = endcp;
                 return tp;
@@ -750,17 +1059,18 @@ EX_TREE        *parse_unary(
 
     /* Numeric constants are trickier than they need to be, */
     /* since local labels start with a digit too. */
-    if (isdigit(*cp)) {
-        char           *label;
-        int             local;
+    {
+        int             mark;
+        char           *q = skip_blockmark(cp, &mark);
 
-        if ((label = get_symbol(cp, NULL, &local)) == NULL) {
+        if (isdigit(*q)) {
+        /* Only a local label gets to keep the token.  See is_local_label
+           for why get_symbol's answer will not do here. */
+
+        if (!is_local_label(q) && !is_dollar_name(q)) {
             char           *endcp;
             unsigned long   value;
             int             rad = radix;
-
-            /* get_symbol returning NULL assures me that it's not a
-               local label.  */
 
             /* Look for a trailing period, to indicate decimal... */
             for (endcp = cp; isdigit(*endcp); endcp++) ;
@@ -768,6 +1078,19 @@ EX_TREE        *parse_unary(
                 rad = 10;
 
             value = strtoul(cp, &endcp, rad);
+
+            /* strtoul consumes nothing when the first digit is invalid
+               for the radix -- an 8 or a 9 under the default octal
+               radix, say.  It then leaves endcp at cp, and handing the
+               caller a token that spans no text makes any loop over
+               the expression spin forever.  Treat it like an illegal
+               label: eat the character and report an error. */
+
+            if (endcp == cp) {
+                cp++;
+                return ex_err(NULL, cp);
+            }
+
             if (*endcp == '.')
                 endcp++;
 
@@ -778,8 +1101,7 @@ EX_TREE        *parse_unary(
 
             return tp;
         }
-
-        free(label);
+        }
     }
 
     /* Now check for a symbol */

@@ -1,4 +1,7 @@
 # MACRO11
+
+Documents: [user guide](../doc/macro11-user-guide.md), [design](../doc/macro11-design.md), manual page [macro11.1](../doc/macro11.1).
+
 MACRO11 is an PDP-11 cross assembler, written in C.
 Projects files are included only for Win32 platform MS Visual Studio 2015, as it's been used as part of PDP11GUI.
 

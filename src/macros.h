@@ -14,6 +14,8 @@ typedef struct arg {
                                    local symbol */
     char           *label;      /* Argument name */
     char           *value;      /* Default or active substitution */
+    int             literal;    /* Written inside <> or ^x..x: a leading
+                                   backslash is text, not \expression */
 } ARG;
 
 /* A MACRO is a superstructure surrounding a SYMBOL. */
@@ -25,10 +27,17 @@ typedef struct macro {
     BUFFER         *text;       /* The macro text */
 } MACRO;
 
+/* How far an expansion that generates local symbols of its own moves
+   the local symbol block out of the caller's way.  See expandmacro. */
+
+#define LSB_GEN_SHIFT   1000000
+
 typedef struct macro_stream {
     BUFFER_STREAM   bstr;       /* Base class: buffer stream */
     int             nargs;      /* Add number-of-macro-arguments */
     int             cond;       /* Add saved conditional stack */
+    int             shift;      /* How far lsb was moved for this
+                                   expansion, or 0 if it was not */
 } MACRO_STREAM;
 
 
@@ -45,6 +54,10 @@ MACRO          *defmacro(
     char *cp,
     STACK *stack,
     int called);
+
+int             is_expansion_stream(
+    STREAM_VTBL *vtbl);
+void            reset_macro_local_symbols(void);
 
 STREAM         *expandmacro(
     STREAM *refstr,

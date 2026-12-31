@@ -51,6 +51,10 @@ void            my_searchenv(
     char *envname,
     char *hitfile,
     int hitlen);
+char           *dec_filename(
+    char *spec,
+    char *dir,
+    char *inclist);
 
 /* Cover a few platform-dependencies */
 

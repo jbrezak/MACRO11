@@ -188,9 +188,46 @@ SYMBOL         *add_sym(
     SYMBOL         *sym;
     char            label[SYMMAX_MAX + 1];      // big size
 
-    //JH: truncate symbol to SYMMAX
-    strncpy(label, labelraw, symbol_len);
-    label[symbol_len] = 0;
+    if (flags & SYMBOLFLAG_LOCAL) {
+        /* get_symbol mangled this name into "<num>$<lsb>" so that each
+           local symbol block gets its own copy of the number, and the
+           result is deliberately longer than symbol_len.
+
+           Truncating it breaks the binding outright rather than merely
+           shortening it.  get_symbol truncates its input BEFORE the
+           mangling, so "651$" reaches here whole as "651$113" while
+           the reference side looks up that same seven-character
+           string; lookup_sym compares with strcmp and does not
+           truncate.  Stored as "651$11", looked up as "651$113", the
+           two never meet, and every branch to a local symbol past
+           about the ninetieth label in the file reports "Bad branch
+           target".  That is sshdauth.mac:567 and :570, and
+           sshdkey.mac:169.
+
+           The six-character limit is DEC's on symbols a programmer
+           writes and the linker can see.  A local symbol never leaves
+           the module -- LR 3.5 says they "do not appear in
+           cross-reference listings and require less symbol table space
+           than other types of symbols" -- so there is nothing for the
+           limit to protect here.  Copying the whole name keeps the
+           block number in the identity, which is the part that has to
+           survive; LR 3.5: "local symbols cannot be referenced from
+           outside their respective local symbol blocks."
+
+           Note what the alternative would cost.  Truncating the
+           mangled name on both sides makes the two agree, but it
+           aliases blocks: "651$11" is then both block 11 and blocks
+           110 through 119, so a reference binds to whichever block
+           happened to be defined last.  That is a wrong address
+           instead of a missing one, which is worse. */
+
+        strncpy(label, labelraw, sizeof(label) - 1);
+        label[sizeof(label) - 1] = 0;
+    } else {
+        //JH: truncate symbol to SYMMAX
+        strncpy(label, labelraw, symbol_len);
+        label[symbol_len] = 0;
+    }
 
     sym = lookup_sym(label, table);
     if (sym != NULL) {
@@ -270,11 +307,29 @@ void add_symbols(
     add_sym(".IFNDF", P_IFDF, 0, &pseudo_section, &system_st);
     add_sym(".IFF", P_IFF, 0, &pseudo_section, &system_st);
     add_sym(".IFT", P_IFT, 0, &pseudo_section, &system_st);
+
+    /* LR 6.9.4 keeps the PAL-11R spellings working.  They fuse the
+       condition into the directive name -- .IFL is .IF LT, .IFZ is
+       .IF EQ -- so they carry P_IFPAL and assemble.c reads the
+       condition off op->label.  There is no PAL-11R "greater than or
+       equal", and LR 6.9.4 lists none, so .IFGE is not here. */
+
+    add_sym(".IFZ", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFEQ", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFNZ", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFNE", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFL", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFLT", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFG", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFGT", P_IFPAL, 0, &pseudo_section, &system_st);
+    add_sym(".IFLE", P_IFPAL, 0, &pseudo_section, &system_st);
+
     add_sym(".IFTF", P_IFTF, 0, &pseudo_section, &system_st);
     add_sym(".IIF", P_IIF, 0, &pseudo_section, &system_st);
     add_sym(".INCLUDE", P_INCLUDE, 0, &pseudo_section, &system_st);
     add_sym(".IRP", P_IRP, 0, &pseudo_section, &system_st);
     add_sym(".IRPC", P_IRPC, 0, &pseudo_section, &system_st);
+    add_sym(".LIBRARY", P_LIBRARY, 0, &pseudo_section, &system_st);
     add_sym(".LIMIT", P_LIMIT, 0, &pseudo_section, &system_st);
     add_sym(".LIST", P_LIST, 0, &pseudo_section, &system_st);
     add_sym(".MCALL", P_MCALL, 0, &pseudo_section, &system_st);

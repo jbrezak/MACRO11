@@ -14,11 +14,6 @@ int             radix = 8;      /* The current input conversion radix */
 
 
 int             lsb = 0;        /* The current local symbol section identifier */
-int             last_lsb = 0;   /* The last block in which a macro
-                                   automatic label was created */
-
-int             last_locsym = 32768;    /* The last local symbol number generated */
-
 
 int             enabl_debug = 0;        /* Whether assembler debugging is enabled */
 
@@ -38,6 +33,16 @@ int             suppressed = 0; /* Assembly suppressed by failed conditional */
 MLB            *mlbs[MAX_MLBS]; /* macro libraries specified on the
                                    command line */
 int             nr_mlbs = 0;    /* Number of macro libraries */
+
+/* System macro libraries, searched after every -m library.  See the
+   note in assemble_globals.h. */
+
+MLB            *sysmlbs[MAX_MLBS];
+int             nr_sysmlbs = 0;
+
+/* The -I include search path.  See the note in assemble_globals.h. */
+
+char           *include_path = NULL;
 
 COND            conds[MAX_CONDS];       /* Stack of recent conditions */
 int             last_cond;      /* 0 means no stacked cond. */

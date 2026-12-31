@@ -1,6 +1,7 @@
 #define ASSEMBLE__C
 
 
+#include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -30,6 +31,84 @@
 /* This function is way way too large, because I just coded most of
    the operation code and pseudo-op handling right in line.  */
 
+/* is_expansion_stream now lives in macros.c, which is where
+   expandmacro needs it too. */
+
+/* Read one .PSECT option.  get_symbol() cannot: it clamps a token to
+   symbol_len characters, six by default, and "OVR.REL" is seven, so it
+   comes back as "OVR.RE" and splits into OVR and RE.  DEC puts no such
+   limit on an option name, so read the token here.  issym() holds right
+   up to the comma or whitespace that ends it. */
+
+static char *get_psect_option(
+    char *cp,
+    char **endp)
+{
+    char           *start;
+    char           *out;
+    int             len;
+
+    cp = skipwhite(cp);
+    start = cp;
+
+    while (issym(*cp))
+        cp++;
+
+    len = (int) (cp - start);
+    if (len == 0)
+        return NULL;
+
+    out = memcheck(malloc(len + 1));
+    memcpy(out, start, len);
+    out[len] = 0;
+    upcase(out);
+
+    if (endp)
+        *endp = cp;
+
+    return out;
+}
+
+/* One .PSECT option.  DEC splits an option on ".", so "OVR.REL" sets both
+   OVR and REL, in the order written: its symbol table for such a section
+   reads (RW,D,GBL,REL,OVR) for ".PSECT VDATA,RW,D,GBL,OVR.REL".
+   get_symbol() has to keep the "." -- it is a symbol character everywhere
+   else, in W.NRID and 10$ and "." itself -- so the split happens here. */
+
+static int psect_option(
+    SECTION *sect,
+    char *name)
+{
+    if (strcmp(name, "ABS") == 0) {
+        sect->flags &= ~PSECT_REL;      /* Not relative */
+        sect->flags |= PSECT_COM;       /* implies common */
+    } else if (strcmp(name, "REL") == 0) {
+        sect->flags |= PSECT_REL;       /* Is relative */
+    } else if (strcmp(name, "SAV") == 0) {
+        sect->flags |= PSECT_SAV;       /* Is root */
+    } else if (strcmp(name, "CON") == 0) {
+        sect->flags &= ~PSECT_COM;      /* Concatenated, the default */
+    } else if (strcmp(name, "OVR") == 0) {
+        sect->flags |= PSECT_COM;       /* Is common */
+    } else if (strcmp(name, "RW") == 0) {
+        sect->flags &= ~PSECT_RO;       /* Not read-only */
+    } else if (strcmp(name, "RO") == 0) {
+        sect->flags |= PSECT_RO;        /* Is read-only */
+    } else if (strcmp(name, "I") == 0) {
+        sect->flags &= ~PSECT_DATA;     /* Not data */
+    } else if (strcmp(name, "D") == 0) {
+        sect->flags |= PSECT_DATA;      /* data */
+    } else if (strcmp(name, "GBL") == 0) {
+        sect->flags |= PSECT_GBL;       /* Global */
+    } else if (strcmp(name, "LCL") == 0) {
+        sect->flags &= ~PSECT_GBL;      /* Local */
+    } else {
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
 static int assemble(
     STACK *stack,
     TEXT_RLD *tr)
@@ -40,6 +119,8 @@ static int assemble(
     char           *label;      /* A label */
     char           *line;       /* The whole line */
     SYMBOL         *op;         /* The operation SYMBOL */
+    char           *palcond;    /* Condition fused into a PAL-11R
+                                   directive name, or NULL */
     int             local;      /* Whether a label is a local label or
                                    not */
 
@@ -56,7 +137,18 @@ static int assemble(
 
     stmtno++;                          /* Increment statement number */
 
-    list_source(stack->top, line);     /* List source */
+
+    /* -e/-d ME says whether the lines a macro or a repeat block
+       expands to are listed.  DEC does not list them, so a listing to
+       compare against one is run with -d ME; without this the body of
+       every expanded macro shows up as extra lines the reference does
+       not have.  .IRP and .IRPC expand the same way as .MACRO, so they
+       count as expansions too.  The line that invoked the macro is
+       still listed -- that is the line this sees first, before the
+       stream is pushed. */
+
+    if (list_me || !is_expansion_stream(stack->top->vtbl))
+        list_source(stack->top, line);
 
     if (suppressed) {
         /* Assembly is suppressed by unsatisfied conditional.  Look
@@ -103,8 +195,10 @@ static int assemble(
 
     /* The line may begin with "label<ws>:[:]" */
 
+    palcond = NULL;
     opcp = cp;
-    if ((label = get_symbol(cp, &ncp, &local)) != NULL) {
+    label = get_symbol(cp, &ncp, &local);
+    while (label != NULL) {            /* several labels may stand on one line: T1:T2:T3: */
         int             flag = SYMBOLFLAG_PERMANENT | SYMBOLFLAG_DEFINITION | local;
         SYMBOL         *sym;
 
@@ -123,6 +217,21 @@ static int assemble(
             if (sym == NULL)
                 report(stack->top, "Illegal symbol definition %s\n", label);
 
+            /* DEC lists the label at its address whether or not the
+               statement produces words.  DOT is still the address the
+               label takes, because nothing on this line has been
+               stored yet. */
+
+            list_label(stack->top, DOT);
+
+            /* A name like 5A$ -- a digit first, a $ last, something other
+               than digits between -- is not one of the numeric local
+               symbols, but DEC does not let it open a local symbol block
+               either: the listings of code that mixes 5$ with 5A$ show
+               references to 6$ reaching across a 5A$ label. */
+            if (isdigit((unsigned char) label[0]) && label[strlen(label) - 1] == '$')
+                local = 1;
+
             free(label);
 
             /* See if local symbol block should be incremented */
@@ -131,8 +240,10 @@ static int assemble(
 
             cp = skipwhite(ncp);
             opcp = cp;
-            label = get_symbol(cp, &ncp, NULL); /* Now, get what follows */
+            label = get_symbol(cp, &ncp, &local); /* Now, get what follows */
+            continue;
         }
+        break;
     }
 
     /* PSEUDO P_IIF jumps here.  */
@@ -232,8 +343,20 @@ static int assemble(
                     sym = NULL;
             }
 
-            if (sym != NULL)
-                list_value(stack->top, sym->value);
+            /* DEC leaves the location column of an assignment empty
+               and puts the value in the word column, where list_xfer
+               writes it.  The marker says the value came from a
+               section rather than from a constant, and that is what
+               sym->section records: add_sym above put a literal in
+               absolute_section and a symbol in the section of the
+               symbol it names. */
+
+            if (sym != NULL) {
+                if (sym->section == &absolute_section)
+                    list_xfer(stack->top, sym->value, "");
+                else
+                    list_xfer(stack->top, sym->value, "'");
+            }
 
             free_tree(value);
             free(label);
@@ -270,6 +393,7 @@ static int assemble(
                 case P_ENDR:
                 case P_ENDM:
                 case P_SBTTL:
+                case P_PAGE:
                 case P_LIST:
                 case P_NLIST:
                 case P_PRINT:
@@ -343,7 +467,18 @@ static int assemble(
                     report(stack->top, "%.*s\n", strcspn(cp, "\n"), cp);
                     return 0;
 
+                /* .SAVE/.RESTORE are a LIFO stack of sections.  main()
+                   starts sect_sp at -1 for the empty stack, so .SAVE
+                   pushes upward from zero and .RESTORE has to pop back
+                   down.  It used to increment as well, which meant the
+                   pointer only ever climbed: sixteen balanced pairs
+                   ran sect_sp off the end of sect_stack. */
+
                 case P_SAVE:
+                    if (sect_sp >= (int) (sizeof(sect_stack) / sizeof(sect_stack[0])) - 1) {
+                        report(stack->top, "Section stack overflow on .SAVE\n");
+                        return 0;
+                    }
                     sect_sp++;
                     sect_stack[sect_sp] = current_pc->section;
                     return 1;
@@ -354,7 +489,7 @@ static int assemble(
                         return 0;
                     } else {
                         go_section(tr, sect_stack[sect_sp]);
-                        sect_sp++;
+                        sect_sp--;
                     }
                     return 1;
 
@@ -439,9 +574,60 @@ static int assemble(
                         return 1;
                     }
 
+                /* .LIBRARY declares where .MCALL will look for macros,
+                   in RSX-11M's slash-delimited logical-name form, as in
+                   .LIBRARY /LB:[1,1]BQTMAC/.  macro11 gets its libraries
+                   from -m on the command line and searches all of them
+                   for every .MCALL, so there is nowhere here to point
+                   the search -- the directive is accepted and the names
+                   are only checked against what -m actually registered. */
+
+                case P_LIBRARY:
+                    {
+                        /* getstring cannot be used here: it stops
+                           at a comma, which is inside the UIC of
+                           the RSX-11M form /LB:[1,1]BQTMAC/.  The
+                           specs are slash delimited, so read them
+                           by hand. */
+
+                        cp = skipwhite(cp);
+                        while (!EOL(*cp)) {
+                            char           *begin;
+                            char           *slash;
+                            char           *name;
+
+                            if (*cp != '/') {
+                                report(stack->top,
+                                       "Bad .LIBRARY name, expected /\n");
+                                return 0;
+                            }
+                            begin = ++cp;
+                            slash = strchr(cp, '/');
+                            if (slash == NULL) {
+                                report(stack->top,
+                                       "Bad .LIBRARY name, unterminated /\n");
+                                return 0;
+                            }
+                            name = memcheck(malloc(slash - begin + 1));
+                            memcpy(name, begin, slash - begin);
+                            name[slash - begin] = 0;
+                            cp = slash + 1;
+                            lib_note(name);
+                            free(name);
+                            cp = skipdelim(cp);
+                        }
+                        return 1;
+                    }
+
                 case P_INCLUDE:
                     {
-                        char           *name = getstring(cp, &cp);
+                        /* Not getstring: a comma inside a DEC
+                           [group,member] clause is part of the file
+                           specification, not a field separator. */
+                        char           *name = get_fspec(cp, &cp);
+                        char           *path;
+                        char           *dir;
+                        char           *cp2;
                         STREAM         *incl;
 
                         if (name == NULL) {
@@ -449,13 +635,37 @@ static int assemble(
                             return 0;
                         }
 
-                        incl = new_file_stream(name);
+                        /* A DEC file specification is slash delimited
+                           and may carry a logical name in front of a
+                           colon, as in /CRYPTO$LIB:CRYPTO.INC/.  There
+                           is no DCL here to translate it, so look the
+                           file up instead.  The stream the directive
+                           came from names itself "<file>:<line>-><MAC>"
+                           when it is a macro body, so the file part is
+                           everything before the first colon. */
+
+                        cp2 = strchr(stack->top->name, ':');
+                        if (cp2 != NULL)
+                            *cp2 = 0;
+                        dir = strrchr(stack->top->name, '/');
+                        if (dir != NULL)
+                            *dir = 0;
+                        path = dec_filename(name, stack->top->name,
+                                            include_path);
+                        if (cp2 != NULL)
+                            *cp2 = ':';
+                        if (dir != NULL)
+                            *dir = '/';
+
+                        incl = new_file_stream(path == NULL ? name : path);
                         if (incl == NULL) {
                             report(stack->top, "Unable to open .INCLUDE file %s\n", name);
+                            free(path);
                             free(name);
                             return 0;
                         }
 
+                        free(path);
                         free(name);
 
                         stack_push(stack, incl);
@@ -537,11 +747,46 @@ static int assemble(
                             }
 
                             /* Find the macro in the list of included
-                               macro libraries */
+                               macro libraries.
+
+                               DEC searches these backwards.  LR 7.8: "For
+                               multiple library files, the search for the
+                               named macros begins with the last such file
+                               specified.  The files are searched in reverse
+                               order ... until the required macro definitions
+                               are found."  Table 8-2 says the same thing in
+                               the /ML description: MACRO-11 "searches the
+                               last file specified in the command line first,
+                               then moves backwards through the files given."
+
+                               Walking mlbs forwards instead makes the
+                               earliest -m win, which is the wrong one
+                               whenever two libraries define the same macro.
+                               RMSMAC and the RSX system library both define
+                               GCMLB$, and they are different macros: the RMS
+                               one builds a FAB/RAB/NAM block and emits
+                               /SY:CMI.CMD/, the system one calls NMBLK$ and
+                               emits .RAD50 /CMI/ and /CMD/.  Picking RMS for
+                               SSHMAIN's "CMLB:: GCMLB$ 1,SSH,,CMLUN" is 258
+                               bytes where DEC's is 264. */
+
                             macbuf = NULL;
-                            for (i = 0; i < nr_mlbs; i++)
+                            for (i = nr_mlbs - 1; i >= 0; i--)
                                 if ((macbuf = mlb_entry(mlbs[i], label)) != NULL)
                                     break;
+
+                            /* ... and only then the system libraries,
+                               which are not part of that reverse
+                               order.  LR 7.8: "... finishing, if
+                               necessary, with a search of the system
+                               macro library." */
+
+                            if (macbuf == NULL)
+                                for (i = 0; i < nr_sysmlbs; i++)
+                                    if ((macbuf =
+                                             mlb_entry(sysmlbs[i], label)) !=
+                                        NULL)
+                                        break;
                             if (macbuf != NULL) {
                                 macstr = new_buffer_stream(macbuf, label);
                                 buffer_free(macbuf);
@@ -591,8 +836,15 @@ static int assemble(
                                 }
 
                                 macstr->vtbl->delete(macstr);
-                            } else
-                                report(stack->top, "MACRO %s not found\n", label);
+                            } else {
+                                /* Not in any library, and no NAME.MAC.  DEC's
+                                   MACRO-11 does not stop at that: a name on
+                                   a .MCALL can be a macro that another
+                                   library macro defines when it is expanded
+                                   -- .MCALL OLRDF$,OLREM$ names OLREM$, which
+                                   OLRDF$ defines.  If nothing defines it by
+                                   the time it is used, the use is the error. */
+                            }
 
                             free(label);
                         }
@@ -686,32 +938,121 @@ static int assemble(
                             free_tree(xfer_address);
                         xfer_address = parse_expr(cp, 0);
                     }
+
+                    /* ...and list it.
+
+                       The object module has always carried the address,
+                       as the GSD XFER record, but the listing showed
+                       nothing at all for the line.  DEC prints
+
+                           2061<TAB><TAB>000000'<TAB><TAB>.END<TAB>START
+
+                       for a symbol, and a bare "000001" with no marker
+                       for the default, which is what a .END with no
+                       argument gets -- macro11 has defaulted the
+                       transfer address to 1 since macro11.c:343, and
+                       the SSH KAT listings agree.
+
+                       The two go in different columns, and the tree
+                       type is what tells them apart.  evaluate() is
+                       not the thing to ask: for a symbol in a
+                       relocatable section it hands back a bare EX_SYM
+                       rather than a value. */
+
+                    if (xfer_address != NULL) {
+                        unsigned xfer;
+
+                        if (express_xfer(xfer_address, &xfer)) {
+                            if (xfer_address->type == EX_LIT)
+                                list_value(stack->top, xfer);
+                            else
+                                list_xfer(stack->top, xfer, "'");
+                        }
+                    }
                     return 1;
 
+                case P_IFPAL:
+                    palcond = op->label + 3;        /* past ".IF" */
+                    /* Falls into... */
+
                 case P_IFDF:
-                    opcp = skipwhite(opcp);
-                    cp = opcp + 3;     /* Point cp at the "DF" or
-                                          "NDF" part */
                     /* Falls into... */
                 case P_IIF:
                 case P_IF:
                     {
                         EX_TREE        *value;
                         int             ok;
+                        int             bad;        /* the line is flagged */
 
-                        label = get_symbol(cp, &cp, NULL);      /* Get condition */
+                        if (palcond != NULL) {
+                            /* LR 6.9.4: the PAL-11R spellings fuse the
+                               condition into the name, so the suffix
+                               of op->label is the condition word and
+                               the chain below sees exactly what
+                               ".IF LT" would have given it.  cp is
+                               already on the argument -- it was set
+                               to ncp when the directive was resolved.
+                               This case must not reach the .IFDF
+                               adjustment below, which moves cp
+                               expecting the "DF" of ".IFDF" to still
+                               be there. */
+                            label = memcheck(strdup(palcond));
+                        } else {
+                            if (op->value == P_IFDF) {
+                                opcp = skipwhite(opcp);
+                                cp = opcp + 3;      /* Point cp at
+                                                       the "DF" or
+                                                       "NDF" part */
+                            }
+                            label = get_symbol(cp, &cp, NULL);  /* Get condition */
+                        }
+                        if (label == NULL) {
+                            /* No condition word at all: DEC reads the
+                               rest of the line as an expression and
+                               assembles it when it is non-zero.
+                               get_symbol returns NULL for a digit
+                               string without consuming it, so cp is
+                               already on the expression.  An empty
+                               label reaches the condition chain
+                               below, which has no entry for it. */
+                            label = memcheck(strdup(""));
+                        }
                         cp = skipdelim(cp);
+                        bad = 0;
+
+                        /* LR 6.9.1: "an illegal argument, or a null
+                           argument specified in an .IF directive
+                           causes that line to be flagged with an
+                           error code (A)".  DF, NDF, IDN and DIF
+                           cannot do anything without their argument,
+                           so a missing one is an error.  B and NB are
+                           left alone: an absent macro-type argument
+                           is blank, which is what B tests for. */
 
                         if (strcmp(label, "DF") == 0) {
-                            value = parse_expr(cp, 1);
-                            cp = value->cp;
-                            ok = eval_defined(value);
-                            free_tree(value);
+                            if (EOL(*cp)) {
+                                report(stack->top,
+                                       "Null argument to .IF DF\n");
+                                bad = 1;
+                                ok = FALSE;
+                            } else {
+                                value = parse_expr(cp, 1);
+                                cp = value->cp;
+                                ok = eval_defined(value);
+                                free_tree(value);
+                            }
                         } else if (strcmp(label, "NDF") == 0) {
-                            value = parse_expr(cp, 1);
-                            cp = value->cp;
-                            ok = eval_undefined(value);
-                            free_tree(value);
+                            if (EOL(*cp)) {
+                                report(stack->top,
+                                       "Null argument to .IF NDF\n");
+                                bad = 1;
+                                ok = FALSE;
+                            } else {
+                                value = parse_expr(cp, 1);
+                                cp = value->cp;
+                                ok = eval_undefined(value);
+                                free_tree(value);
+                            }
                         } else if (strcmp(label, "B") == 0) {
                             char           *thing;
 
@@ -732,32 +1073,45 @@ static int assemble(
                                 thing = memcheck(strdup(""));
                             ok = (*thing != 0);
                             free(thing);
-                        } else if (strcmp(label, "IDN") == 0) {
+                        } else if (strcmp(label, "IDN") == 0 ||
+                                   strcmp(label, "DIF") == 0) {
                             char           *thing1,
                                            *thing2;
+                            int             idn;
 
+                            /* IDN and DIF differ only in the sense of
+                               the comparison, and both need two
+                               macro-type arguments.  Comparing what
+                               is there against the empty string when
+                               the second is missing -- which is what
+                               this used to do -- decides the
+                               condition from a typo rather than
+                               flagging it. */
+
+                            idn = (strcmp(label, "IDN") == 0);
                             thing1 = getstring(cp, &cp);
                             cp = skipdelim(cp);
-                            if (!EOL(*cp))
-                                thing2 = getstring(cp, &cp);
-                            else
-                                thing2 = memcheck(strdup(""));
-                            ok = (strcmp(thing1, thing2) == 0);
-                            free(thing1);
-                            free(thing2);
-                        } else if (strcmp(label, "DIF") == 0) {
-                            char           *thing1,
-                                           *thing2;
+                            if (EOL(*cp)) {
+                                report(stack->top,
+                                       "Null argument to .IF %s\n", label);
+                                bad = 1;
+                                ok = FALSE;
+                                thing2 = NULL;
+                            } else {
+                                int cmp;
 
-                            thing1 = getstring(cp, &cp);
-                            cp = skipdelim(cp);
-                            if (!EOL(*cp))
                                 thing2 = getstring(cp, &cp);
-                            else
-                                thing2 = memcheck(strdup(""));
-                            ok = (strcmp(thing1, thing2) != 0);
+                                cmp = strcmp(thing1, thing2);
+                                /* Not "cmp == idn": strcmp returns any
+                                   non-zero, not one, so that only
+                                   ever held when the two strings
+                                   matched and idn was 0 -- which made
+                                   DIF agree with IDN. */
+                                ok = idn ? (cmp == 0) : (cmp != 0);
+                            }
                             free(thing1);
-                            free(thing2);
+                            if (thing2 != NULL)
+                                free(thing2);
                         } else {
                             int             sword;
                             unsigned        uword;
@@ -765,14 +1119,27 @@ static int assemble(
 
                             cp = value->cp;
 
+                            /* The condition is not listed.  DEC leaves
+                               the location and word columns of a .IF
+                               line empty however the condition
+                               evaluates, so printing the value of the
+                               expression here put a number on every
+                               .IF in the listing that the reference
+                               does not have -- and for a labelled .IF
+                               it put the condition's value where DEC
+                               has the address the label takes.
+
+                                  70<TAB><TAB><TAB><TAB><TAB><TAB>.IF NE DEBUG
+
+                               A labelled .IF still gets its address,
+                               from list_label above. */
+
                             if (value->type != EX_LIT) {
                                 report(stack->top, "Bad .IF expression\n");
-                                list_value(stack->top, 0);
                                 free_tree(value);
+                                bad = 1;
                                 ok = FALSE;     /* Pick something. */
                             } else {
-                                unsigned        word;
-
                                 /* Convert to signed and unsigned words */
                                 sword = value->data.lit & 0x7fff;
 
@@ -785,19 +1152,30 @@ static int assemble(
                                 uword = value->data.lit & 0xffff;
 
                                 if (strcmp(label, "EQ") == 0 || strcmp(label, "Z") == 0)
-                                    ok = (uword == 0), word = uword;
+                                    ok = (uword == 0);
                                 else if (strcmp(label, "NE") == 0 || strcmp(label, "NZ") == 0)
-                                    ok = (uword != 0), word = uword;
+                                    ok = (uword != 0);
                                 else if (strcmp(label, "GT") == 0 || strcmp(label, "G") == 0)
-                                    ok = (sword > 0), word = sword;
+                                    ok = (sword > 0);
                                 else if (strcmp(label, "GE") == 0)
-                                    ok = (sword >= 0), word = sword;
+                                    ok = (sword >= 0);
                                 else if (strcmp(label, "LT") == 0 || strcmp(label, "L") == 0)
-                                    ok = (sword < 0), word = sword;
+                                    ok = (sword < 0);
                                 else if (strcmp(label, "LE") == 0)
-                                    ok = (sword <= 0), word = sword;
-
-                                list_value(stack->top, word);
+                                    ok = (sword <= 0);
+                                else if (label[0] == 0)
+                                    ok = (uword != 0);   /* .IF <expr> */
+                                else {
+                                    /* The chain used to fall off the
+                                       end with ok unassigned, so a
+                                       condition it did not know was
+                                       decided by the stack junk left
+                                       in the variable. */
+                                    report(stack->top,
+                                           "Bad .IF condition %s\n", label);
+                                    bad = 1;
+                                    ok = FALSE;
+                                }
 
                                 free_tree(value);
                             }
@@ -815,7 +1193,10 @@ static int assemble(
                                 label = get_symbol(cp, &ncp, &local);
                                 goto reassemble;
                             }
-                            return 1;
+                            /* LR 6.9.3: an unlisted condition test,
+                               an illegal argument or a null argument
+                               in an .IIF is flagged (A) too. */
+                            return bad ? 0 : 1;
                         }
 
                         push_cond(ok, stack->top);
@@ -824,8 +1205,16 @@ static int assemble(
                             suppressed++;       /* Assembly
                                                    suppressed
                                                    until .ENDC */
+
+                        /* report() printed a diagnostic but the line
+                           was still assembled, so nothing above
+                           counted it and a source whose only errors
+                           were of this kind exited 0 with ***ERROR on
+                           stderr.  The block is still pushed, so the
+                           matching .ENDC balances; only the return
+                           says the line was bad. */
+                        return bad ? 0 : 1;
                     }
-                    return 1;
 
                 case P_IFF:
                     if (last_cond < 0) {
@@ -863,17 +1252,33 @@ static int assemble(
                     pop_cond(last_cond - 1);
                     return 1;
 
+                /* Padding is a location-counter adjustment and puts
+                   nothing in the object module, so there is nothing for
+                   the listing to show.  DEC lists neither the address
+                   nor a word for it -- ".EVEN" between LTRBF at 013306
+                   and VERL at 013310 in SSHMAIN occupies a line with
+                   neither column filled, exactly as it does for a no-op
+                   .EVEN.  Listing the pad byte instead made the line
+                   look as though a zero had been stored, which it has
+                   not: store_word is never called here.  .BLKB has the
+                   same property and has always been listed bare. */
+
+                /* The pad byte belongs to the section even when nothing
+                   follows it: "PRBUF: .BLKB 65. / .EVEN / .END" is a
+                   section of 66 bytes (the TKB map of TSTNTPK, VERIFY's
+                   DATA), so the size follows DOT as it does for storing. */
+
                 case P_EVEN:
                     if (DOT & 1) {
-                        list_word(stack->top, DOT, 0, 1, "");
                         DOT++;
+                        change_dot(tr, 0);
                     }
                     return 1;
 
                 case P_ODD:
                     if (!(DOT & 1)) {
-                        list_word(stack->top, DOT, 0, 1, "");
                         DOT++;
+                        change_dot(tr, 0);
                     }
                     return 1;
 
@@ -913,35 +1318,34 @@ static int assemble(
 
                         while (cp = skipdelim(cp), !EOL(*cp)) {
                             /* Parse section options */
-                            label = get_symbol(cp, &cp, NULL);
-                            if (strcmp(label, "ABS") == 0) {
-                                sect->flags &= ~PSECT_REL;      /* Not relative */
-                                sect->flags |= PSECT_COM;       /* implies common */
-                            } else if (strcmp(label, "REL") == 0) {
-                                sect->flags |= PSECT_REL;       /* Is relative */
-                            } else if (strcmp(label, "SAV") == 0) {
-                                sect->flags |= PSECT_SAV;       /* Is root */
-                            } else if (strcmp(label, "OVR") == 0) {
-                                sect->flags |= PSECT_COM;       /* Is common */
-                            } else if (strcmp(label, "RW") == 0) {
-                                sect->flags &= ~PSECT_RO;       /* Not read-only */
-                            } else if (strcmp(label, "RO") == 0) {
-                                sect->flags |= PSECT_RO;        /* Is read-only */
-                            } else if (strcmp(label, "I") == 0) {
-                                sect->flags &= ~PSECT_DATA;     /* Not data */
-                            } else if (strcmp(label, "D") == 0) {
-                                sect->flags |= PSECT_DATA;      /* data */
-                            } else if (strcmp(label, "GBL") == 0) {
-                                sect->flags |= PSECT_GBL;       /* Global */
-                            } else if (strcmp(label, "LCL") == 0) {
-                                sect->flags &= ~PSECT_GBL;      /* Local */
-                            } else {
-                                report(stack->top, "Unknown flag %s given to " ".PSECT directive\n", label);
-                                free(label);
+                            char           *part;
+                            int             ok = TRUE;
+
+                            label = get_psect_option(cp, &cp);
+                            if (label == NULL) {
+                                report(stack->top, "Unknown flag given to " ".PSECT directive\n");
                                 return 0;
                             }
 
+                            for (part = label; part != NULL && ok;) {
+                                char           *dot = strchr(part, '.');
+
+                                if (dot != NULL)
+                                    *dot = 0;
+
+                                ok = psect_option(sect, part);
+                                if (!ok) {
+                                    report(stack->top, "Unknown flag %s given to " ".PSECT directive\n", part);
+                                    break;
+                                }
+
+                                part = (dot != NULL) ? dot + 1 : NULL;
+                            }
+
                             free(label);
+
+                            if (!ok)
+                                return 0;
                         }
 
                         go_section(tr, sect);
@@ -1004,19 +1408,69 @@ static int assemble(
                 case P_BLKW:
                 case P_BLKB:
                     {
-                        EX_TREE        *value = parse_expr(cp, 0);
-                        int             ok = 1;
+                        EX_TREE        *value;
+                        unsigned        count;
+                        char           *arg = skipwhite(cp);
 
-                        if (value->type != EX_LIT) {
-                            report(stack->top, "Argument to .BLKB/.BLKW " "must be constant\n");
-                            ok = 0;
-                        } else {
-                            list_value(stack->top, DOT);
-                            DOT += value->data.lit * (op->value == P_BLKW ? 2 : 1);
-                            change_dot(tr, 0);
+                        /* LR 6.5.3: "These directives should not be
+                           used without arguments.  However, if no
+                           argument is present, a default value of 1 is
+                           assumed."  Figure 6-6 prints bare ".BLKB"
+                           lines -- "CHRSAV: .BLKB", "FLAG: .BLKB" -- as
+                           ordinary usage, not as an error.
+
+                           Without this the operand-less form went to
+                           parse_expr with nothing left on the line,
+                           which does not reduce to a literal, and the
+                           line was rejected with "Argument to .BLKB/.BLKW
+                           must be constant" while reserving nothing at
+                           all.  DEC reserves one word, which SHW.LST
+                           shows plainly: SSHVCL at 000000, SSHKCL at
+                           000002, SSHKSL at 000004, SSHHMK at 000006,
+                           SSHSFZ at 000010.
+
+                           This is not a corner of the language nobody
+                           uses.  The DCB, SCB and UCB pointers in
+                           sshdscr.inc are written this way and 17 of
+                           the SSH samples include that file, so every
+                           address after them landed short by a word.
+
+                           Blank .BYTE above does the same thing for the
+                           same reason, with 0 as its default. */
+
+                        if (EOL(*arg))
+                            count = 1;
+                        else {
+                            value = parse_expr(arg, 0);
+
+                            if (value->type != EX_LIT) {
+                                report(stack->top, "Argument to .BLKB/.BLKW "
+                                       "must be constant\n");
+                                free_tree(value);
+                                return 0;
+                            }
+
+                            count = value->data.lit;
+                            free_tree(value);
                         }
-                        free_tree(value);
-                        return ok;
+
+                        list_value(stack->top, DOT);
+                        {
+                            const unsigned before = DOT;
+
+                            DOT += count * (op->value == P_BLKW ? 2 : 1);
+                            /* The PDP-11 address space is 16 bits.  An absolute section that is positioned just below
+                               the top (".=177756", as the executive's UCB offset table does) and reserves space across
+                               zero must wrap to 0.  Left as 200000 it put bit 16 in every label that follows (U.CCBA
+                               and the rest of UCBDF$), and from there into .BLKB counts and ULEN/2 style divisions:
+                               PTYINI copied 32812 words per unit instead of 44.  Only a crossing of the 16-bit
+                               boundary from below wraps: a negative origin (".=-20.") already counts up through zero
+                               in 32 bits. */
+                            if (!(current_pc->section->flags & PSECT_REL) && before <= 0xFFFF && DOT > 0xFFFF)
+                                DOT &= 0xFFFF;
+                        }
+                        change_dot(tr, 0);
+                        return 1;
                     }
 
                 case P_ASCIZ:
@@ -1026,7 +1480,50 @@ static int assemble(
 
                         do {
                             cp = skipwhite(cp);
-                            if (*cp == '<' || *cp == '^') {
+                            if (*cp == '<') {
+                                /* One bracketed group is exactly one
+                                   character.  LR 6.3.4: "A non-printing
+                                   character can be expressed only by
+                                   enclosing its equivalent octal value
+                                   within angle brackets.  Each set of
+                                   angle brackets so used represents a
+                                   single character."
+
+                                   parse_expr will not do this.  It
+                                   parses a whole expression, so
+                                   whatever follows the closing '>' gets
+                                   folded in when that character happens
+                                   to be a binary operator.  ".ASCII
+                                   <12>/SSH>/" is exactly that shape: the
+                                   '/' that opens the next string is
+                                   division at parse.c, the tail is
+                                   absorbed into the expression for
+                                   <12>, and the line dies with
+                                   "Invalid expression".  brackrange
+                                   locates the matching '>' first; the
+                                   expression is then parsed out of a
+                                   copy that stops there. */
+
+                                int             start,
+                                                len;
+                                char           *endcp;
+                                char           *inner;
+
+                                if (!brackrange(cp, &start, &len, &endcp)) {
+                                    report(stack->top,
+                                           "Illegal .ASCII expression\n");
+                                    return 0;
+                                }
+
+                                inner = memcheck(malloc(len + 1));
+                                memcpy(inner, cp + start, len);
+                                inner[len] = 0;
+
+                                value = parse_expr(inner, 0);
+                                cp = endcp;
+                                store_value(stack, tr, 1, value);
+                                free_tree(value);
+                            } else if (*cp == '^') {
                                 /* A byte value */
                                 value = parse_expr(cp, 0);
                                 cp = value->cp;
@@ -1224,8 +1721,37 @@ static int assemble(
                                 offset = value->data.lit - (DOT + 2);
                             }
 
+                            /* Out of range, DEC still assembles the line.
+
+                               LR, "Addressing modes", on the branch
+                               instructions: the low-order byte carries
+                               an 8-bit signed offset, and a target
+                               whose offset falls outside -128..+127
+                               "generate[s] an error code (A) in the
+                               assembly listing".  Flagged, but still
+                               assembled -- and what it fills in is 0377,
+                               an offset of -1 rather than nothing.
+
+                               TSTRMSCF.LST shows this on both branch
+                               shapes and across every distance in the
+                               file.  Nine BCS to F10$..F83$, at byte
+                               distances 0472 through 01114, all come out
+                               103777 -- that is BCS's 0103400 with 0377
+                               ORed into the low byte.  Ten BR to F98$,
+                               at distances 0402 through 01214, all come
+                               out 000777, the same 0377 ORed into BR's
+                               000400.  No formula produces one constant
+                               from those distances, so it is the filler
+                               DEC uses, not a truncated offset.
+
+                               This used to write 0, which left the
+                               offset field clear -- a branch to the
+                               instruction after it.  Both are wrong
+                               code for a source that will not link;
+                               0377 is what DEC wrote. */
+
                             if (!check_branch(stack, offset, -256, 255))
-                                offset = 0;
+                                offset = 0777;
 
                             /* Emit the branch code */
                             offset &= 0777;     /* Reduce to 9 bits */

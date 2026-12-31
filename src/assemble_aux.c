@@ -305,6 +305,36 @@ int express_sym_offset(
 }
 
 /*
+  Reduce a transfer address to the number it stands for, or fail.
+
+  The .END handler calls this to list the address while the listing
+  is still open.  write_globals makes the same reduction at the end
+  of the pass, but it keeps the section and the displacement apart
+  so the linker can relocate, and it runs after the listing is
+  closed, so the two cannot share the code -- only the rule.  By the
+  time .END is reached in the second pass every symbol on the line
+  has been assembled. */
+
+int express_xfer(
+    EX_TREE *value,
+    unsigned *result)
+{
+    SYMBOL         *sym;
+    unsigned        offset;
+
+    if (value->type == EX_LIT) {
+        *result = value->data.lit;
+        return 1;
+    }
+
+    if (!express_sym_offset(value, &sym, &offset))
+        return 0;
+
+    *result = sym->value + offset;
+    return 1;
+}
+
+/*
   Translate an EX_TREE into a TEXT_COMPLEX suitable for encoding
   into the object file. */
 
@@ -640,17 +670,72 @@ int do_word(
         store_word(stack->top, tr, 1, 0);       /* Align it */
     }
 
-    do {
-        EX_TREE        *value = parse_expr(cp, 0);
+    for (;;) {
+        char           *p = skipwhite(cp);
+        EX_TREE        *value;
+
+        /* One element per iteration, stepped by exactly one comma.  The
+           loop this replaces ran skipdelim twice per element -- once
+           after the expression and again in the while condition -- so a
+           doubled comma lost an element, and a null expression was handed
+           to parse_expr, which has nowhere to put it.
+
+           LR 6.3.1 and 6.3.2 make the null case legal and give it a
+           value: an expression in a .BYTE or .WORD list may be omitted,
+           and a null one is interpreted as zero.  ".WORD ,5," stores
+           three words -- 0, 5 and 0 -- and ".BYTE ,,," reserves four
+           zero bytes.  So the count is one more than the number of
+           commas, and a trailing comma still introduces a final null.
+
+           This is what a blank macro argument runs into.  QDPB$ emits
+           ".BYTE EFN,0", and every QIO$ caller that has no error-file
+           number passes EFN blank, so the static DPB it builds was
+           reporting the missing EFN as an invalid expression instead of
+           storing the zero byte DEC stores. */
+
+        if (EOL(*p) || *p == ',') {
+            value = new_ex_tree();
+            value->type = EX_LIT;
+            value->data.lit = 0;
+            value->cp = p;
+            cp = p;
+        } else {
+            value = parse_expr(p, 0);
+            cp = value->cp;
+        }
 
         store_value(stack, tr, size, value);
-
-        cp = skipdelim(value->cp);
-
         free_tree(value);
-    } while (cp = skipdelim(cp), !EOL(*cp));
 
-    return 1;
+        /* Where parse_expr stopped is not necessarily the separator: it
+           can leave the whitespace that follows the expression, and
+           stepping over that as though it were a comma is what turned
+           every ".WORD 0" into two words.  Skip to the real delimiter
+           first. */
+
+        cp = skipwhite(cp);
+
+        if (EOL(*cp))
+            return 1;
+
+        if (*cp != ',') {
+            /* Neither a separator nor the end of the field, so the
+               operand list is malformed.  Stop rather than re-parse the
+               same position: the old loop stepped the delimiter twice
+               and would have gone round again here. */
+
+            return 1;
+        }
+
+        cp = skipwhite(cp + 1);
+        if (EOL(*cp)) {
+            /* The field ends in a comma, so there is one more, null,
+               element after it. */
+
+            store_word(stack->top, tr, size, 0);
+            return 1;
+        }
+    }
 }
 
 /*
